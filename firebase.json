@@ -1,0 +1,38 @@
+{
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "agricultural-app-24479",
+          "appId": "1:107976419725:android:159727b09d7466d7dc75c4",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "agricultural-app-24479",
+          "configurations": {
+            "android": "1:107976419725:android:159727b09d7466d7dc75c4",
+            "ios": "1:107976419725:ios:50b62467184324dbdc75c4",
+            "macos": "1:107976419725:ios:50b62467184324dbdc75c4",
+            "web": "1:107976419725:web:e2476a3075cec014dc75c4",
+            "windows": "1:107976419725:web:f407fabcd830cc79dc75c4"
+          }
+        }
+      }
+    }
+  },
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "emulators": {
+    "firestore": {
+      "port": 8080
+    },
+    "ui": {
+      "enabled": false
+    },
+    "singleProjectMode": true
+  }
+}

@@ -1,0 +1,648 @@
+rules_version = '2';
+
+// GrowLedger security rules.
+//
+// Everything is denied unless a rule below allows it. A collection is only
+// opened here once its module stores real data (see docs/DATA_INTEGRATION.md),
+// and every write is validated for shape, type and size.
+//
+// Data layout:
+//   users/{uid}                       a person's profile; only that person
+//   workspaces/{wsId}                 a farm business; wsId == owner's uid
+//   workspaces/{wsId}/members/{uid}   people the owner shares it with
+//   workspaces/{wsId}/farms/{farmId}  farms, with their fields embedded
+//   workspaces/{wsId}/<records>/{id}  crops, money, stock, workers, … (below)
+//   listings/{id}                     marketplace listings (shared)
+//   listings/{id}/offers/{uid}        one offer per person, private
+//   buyerRequests/{id}                what people want to buy (shared)
+//   buyerRequests/{id}/offers/{uid}
+//   feedback/{id}                     messages to the team (write-only)
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------- helpers
+
+    // Signed in with a confirmed email address (Google accounts always are).
+    function verified() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isSelf(uid) {
+      return verified() && request.auth.uid == uid;
+    }
+
+    function memberPath(wsId) {
+      return /databases/$(database)/documents/workspaces/$(wsId)/members/$(request.auth.uid);
+    }
+
+    // The owner is checked first, so their own requests cost no extra reads.
+    function isOwner(wsId) {
+      return isSelf(wsId);
+    }
+
+    function isMember(wsId) {
+      return verified() && exists(memberPath(wsId));
+    }
+
+    function canRead(wsId) {
+      return isOwner(wsId) || isMember(wsId);
+    }
+
+    // Owner, or a member whose role is one of [roles].
+    function canEdit(wsId, roles) {
+      return isOwner(wsId)
+        || (isMember(wsId) && get(memberPath(wsId)).data.role in roles);
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function isText(v, min, max) {
+      return v is string && v.size() >= min && v.size() <= max;
+    }
+
+    function isOptionalText(data, key, max) {
+      return !(key in data) || data[key] == null || isText(data[key], 0, max);
+    }
+
+    function isStringList(v, max) {
+      return v is list && v.size() <= max;
+    }
+
+    function isNum(v, min, max) {
+      return v is number && v >= min && v <= max;
+    }
+
+    function isInt(v, min, max) {
+      return v is int && v >= min && v <= max;
+    }
+
+    function isOptionalInt(data, key, min, max) {
+      return !(key in data) || data[key] == null || isInt(data[key], min, max);
+    }
+
+    function isOptionalNum(data, key, min, max) {
+      return !(key in data) || data[key] == null || isNum(data[key], min, max);
+    }
+
+    function isOptionalTs(data, key) {
+      return !(key in data) || data[key] == null || data[key] is timestamp;
+    }
+
+    // A list of short strings.
+    function isTextList(v, max) {
+      return v is list && v.size() <= max;
+    }
+
+    // createdAt is set once by the server; updatedAt on every write.
+    function stampsOnCreate() {
+      return incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+    }
+
+    function stampsOnUpdate() {
+      return incoming().createdAt == resource.data.createdAt
+        && incoming().updatedAt == request.time;
+    }
+
+    // ------------------------------------------------------------------ users
+
+    // A device position saved for local weather (no history is kept).
+    function validPlace(l) {
+      return l is map
+        && l.keys().hasOnly(['lat', 'lng', 'label', 'at'])
+        && l.lat is number && l.lat >= -90 && l.lat <= 90
+        && l.lng is number && l.lng >= -180 && l.lng <= 180
+        && isOptionalText(l, 'label', 160)
+        && l.at is timestamp;
+    }
+
+    function validProfile(d) {
+      return d.keys().hasOnly([
+          'fullName', 'email', 'phone', 'photo', 'role', 'country',
+          'province', 'city', 'language', 'experience', 'crops',
+          'notifications', 'reminderTime', 'channels', 'units', 'currency',
+          'workspaceId', 'setupComplete', 'lastLocation', 'readAlerts',
+          'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasAll([
+          'fullName', 'role', 'workspaceId', 'setupComplete',
+          'createdAt', 'updatedAt'
+        ])
+        && isText(d.fullName, 2, 80)
+        && isOptionalText(d, 'email', 254)
+        && isOptionalText(d, 'phone', 30)
+        && (!('photo' in d) || d.photo == null
+            || (d.photo is bytes && d.photo.size() <= 150000))
+        && d.role in ['farmer', 'owner', 'manager', 'business']
+        && isOptionalText(d, 'country', 80)
+        && isOptionalText(d, 'province', 80)
+        && isOptionalText(d, 'city', 80)
+        && isOptionalText(d, 'language', 30)
+        && isOptionalText(d, 'experience', 30)
+        && (!('crops' in d) || isStringList(d.crops, 40))
+        && (!('notifications' in d) || (d.notifications is map
+            && d.notifications.size() <= 20))
+        && isOptionalText(d, 'reminderTime', 30)
+        && (!('channels' in d) || isStringList(d.channels, 10))
+        && isOptionalText(d, 'units', 30)
+        && isOptionalText(d, 'currency', 30)
+        && d.setupComplete is bool
+        && (!('readAlerts' in d) || isStringList(d.readAlerts, 300))
+        && (!('lastLocation' in d) || d.lastLocation == null
+            || validPlace(d.lastLocation))
+        // For now everyone works in their own workspace.
+        && d.workspaceId == request.auth.uid;
+    }
+
+    match /users/{uid} {
+      allow get: if isSelf(uid);
+      allow list: if false;
+      allow create: if isSelf(uid) && validProfile(incoming()) && stampsOnCreate();
+      allow update: if isSelf(uid) && validProfile(incoming()) && stampsOnUpdate();
+      // "Delete account": the app removes the profile last, after the
+      // rest of the account's data (see lib/data/firestore/account_deletion.dart).
+      allow delete: if isSelf(uid);
+    }
+
+    // ------------------------------------------------------------- workspaces
+
+    match /workspaces/{wsId} {
+      allow get: if canRead(wsId);
+      allow list: if false;
+      allow create: if isOwner(wsId)
+        && incoming().keys().hasOnly(['name', 'ownerId', 'createdAt', 'updatedAt'])
+        && isText(incoming().name, 1, 80)
+        && incoming().ownerId == wsId
+        && stampsOnCreate();
+      allow update: if isOwner(wsId)
+        && incoming().diff(resource.data).affectedKeys().hasOnly(['name', 'updatedAt'])
+        && isText(incoming().name, 1, 80)
+        && incoming().updatedAt == request.time;
+      // Only when the owner deletes their account.
+      allow delete: if isOwner(wsId);
+
+      // Sharing a workspace is managed by its owner only. Members can see
+      // who else has access.
+      match /members/{memberUid} {
+        allow read: if canRead(wsId);
+        allow write: if isOwner(wsId) && memberUid != wsId
+          && (request.method == 'delete'
+              || (incoming().keys().hasOnly(['name', 'email', 'role', 'addedAt'])
+                  && incoming().role in ['manager', 'accountant', 'supervisor', 'viewer']));
+      }
+
+      // ---------------------------------------------------------------- farms
+
+      function validFarm(d) {
+        return d.keys().hasOnly([
+            'name', 'location', 'acres', 'irrigation', 'soil', 'ownership',
+            'cover', 'lat', 'lng', 'fields', 'createdBy',
+            'createdAt', 'updatedAt'
+          ])
+          && d.keys().hasAll(['name', 'location', 'acres', 'fields',
+                              'createdAt', 'updatedAt'])
+          && isText(d.name, 2, 80)
+          && isText(d.location, 1, 160)
+          && d.acres is number && d.acres > 0 && d.acres <= 1000000
+          && isOptionalText(d, 'irrigation', 60)
+          && isOptionalText(d, 'soil', 40)
+          && isOptionalText(d, 'ownership', 40)
+          && isOptionalText(d, 'cover', 120)
+          && (!('lat' in d) || d.lat == null
+              || (d.lat is number && d.lat >= -90 && d.lat <= 90))
+          && (!('lng' in d) || d.lng == null
+              || (d.lng is number && d.lng >= -180 && d.lng <= 180))
+          // Fields are embedded so a farm costs one read.
+          && d.fields is list && d.fields.size() <= 200;
+      }
+
+      match /farms/{farmId} {
+        allow read: if canRead(wsId);
+        allow create: if canEdit(wsId, ['manager'])
+          && validFarm(incoming())
+          && incoming().createdBy == request.auth.uid
+          && stampsOnCreate();
+        allow update: if canEdit(wsId, ['manager', 'supervisor'])
+          && validFarm(incoming())
+          && incoming().createdBy == resource.data.createdBy
+          && stampsOnUpdate();
+        allow delete: if canEdit(wsId, ['manager']);
+      }
+
+      // ------------------------------------------------------------- records
+      //
+      // Every record carries createdBy (the author, fixed for life) and
+      // server timestamps. `roles` are the member roles that may write it
+      // besides the owner.
+
+      function canCreateRecord(roles) {
+        return canEdit(wsId, roles)
+          && incoming().createdBy == request.auth.uid
+          && stampsOnCreate();
+      }
+
+      function canUpdateRecord(roles) {
+        return canEdit(wsId, roles)
+          && incoming().createdBy == resource.data.createdBy
+          && stampsOnUpdate();
+      }
+
+      function stamped(keys) {
+        return incoming().keys().hasOnly(keys.concat(['createdBy', 'createdAt', 'updatedAt']));
+      }
+
+      function validActivity(d) {
+        return stamped(['title', 'category', 'farm', 'field', 'date', 'status',
+                        'assignee', 'notes', 'cost'])
+          && isText(d.title, 1, 120)
+          && d.category in ['irrigation', 'fertilizer', 'spraying', 'harvesting',
+                            'sowing', 'tillage', 'labor', 'maintenance']
+          && isText(d.farm, 0, 80) && isText(d.field, 0, 80)
+          && d.date is timestamp
+          && d.status in ['scheduled', 'inProgress', 'completed']
+          && isOptionalText(d, 'assignee', 80)
+          && isOptionalText(d, 'notes', 1000)
+          && isOptionalInt(d, 'cost', 0, 1000000000);
+      }
+
+      function validCrop(d) {
+        return stamped(['cropId', 'farmId', 'variety', 'field', 'acres', 'sownOn',
+                        'harvestOn', 'expectedYield', 'yieldUnit'])
+          && isText(d.cropId, 1, 40)
+          && isText(d.farmId, 0, 40)
+          && isText(d.variety, 0, 80)
+          && isText(d.field, 0, 80)
+          && isNum(d.acres, 0, 1000000)
+          && d.sownOn is timestamp && d.harvestOn is timestamp
+          && d.harvestOn >= d.sownOn
+          && isOptionalNum(d, 'expectedYield', 0, 1000000)
+          && isOptionalText(d, 'yieldUnit', 30);
+      }
+
+      function validHarvest(d) {
+        return stamped(['crop', 'cropId', 'field', 'date', 'quantity', 'unit',
+                        'pricePerUnit', 'buyer', 'grade'])
+          && isText(d.crop, 1, 40)
+          && isOptionalText(d, 'cropId', 40)
+          && isText(d.field, 0, 80)
+          && d.date is timestamp
+          && isNum(d.quantity, 0, 100000000)
+          && isText(d.unit, 1, 30)
+          && isInt(d.pricePerUnit, 0, 100000000)
+          && isText(d.buyer, 0, 120)
+          && isOptionalText(d, 'grade', 30);
+      }
+
+      // Income is positive, expenses negative (whole PKR).
+      function validTransaction(d) {
+        return stamped(['title', 'category', 'amount', 'date', 'party', 'method',
+                        'field', 'note', 'reference', 'cropId'])
+          && isText(d.title, 1, 160)
+          && isText(d.category, 1, 60)
+          && isInt(d.amount, -10000000000, 10000000000) && d.amount != 0
+          && d.date is timestamp
+          && isOptionalText(d, 'party', 120)
+          && isText(d.method, 0, 40)
+          && isOptionalText(d, 'field', 80)
+          && isOptionalText(d, 'note', 1000)
+          && isOptionalText(d, 'reference', 80)
+          && isOptionalText(d, 'cropId', 40);
+      }
+
+      function validBudget(d) {
+        return stamped(['category', 'amount'])
+          && isText(d.category, 1, 60)
+          && isInt(d.amount, 1, 10000000000);
+      }
+
+      function validInventory(d) {
+        return stamped(['name', 'category', 'quantity', 'unit', 'capacity',
+                        'reorderAt', 'unitCost', 'supplierId', 'location'])
+          && isText(d.name, 1, 80)
+          && isText(d.category, 1, 40)
+          && isNum(d.quantity, 0, 100000000)
+          && isText(d.unit, 1, 20)
+          && isNum(d.capacity, 0, 100000000)
+          && isNum(d.reorderAt, 0, 100000000)
+          && isInt(d.unitCost, 0, 100000000)
+          && isOptionalText(d, 'supplierId', 40)
+          && isText(d.location, 0, 80);
+      }
+
+      function validStockMovement(d) {
+        return stamped(['itemId', 'direction', 'quantity', 'date', 'party',
+                        'note', 'amount'])
+          && isText(d.itemId, 1, 40)
+          && d.direction in ['stockIn', 'stockOut']
+          && isNum(d.quantity, 0, 100000000)
+          && d.date is timestamp
+          && isText(d.party, 0, 120)
+          && isOptionalText(d, 'note', 500)
+          && isOptionalInt(d, 'amount', 0, 10000000000);
+      }
+
+      function validPurchase(d) {
+        return stamped(['supplierId', 'itemName', 'quantity', 'unit', 'amount',
+                        'date', 'status', 'invoice'])
+          && isText(d.supplierId, 1, 40)
+          && isText(d.itemName, 1, 80)
+          && isNum(d.quantity, 0, 100000000)
+          && isText(d.unit, 1, 20)
+          && isInt(d.amount, 0, 10000000000)
+          && d.date is timestamp
+          && d.status in ['delivered', 'pending', 'partial']
+          && isOptionalText(d, 'invoice', 500);
+      }
+
+      function validSupplier(d) {
+        return stamped(['name', 'contact', 'phone', 'location', 'categories'])
+          && isText(d.name, 2, 80)
+          && isText(d.contact, 0, 80)
+          && isText(d.phone, 0, 30)
+          && isText(d.location, 0, 120)
+          && isTextList(d.categories, 10);
+      }
+
+      function validWorker(d) {
+        return stamped(['name', 'role', 'phone', 'type', 'wage', 'wageUnit',
+                        'joined', 'field', 'skills', 'cnic', 'village'])
+          && isText(d.name, 2, 80)
+          && isText(d.role, 0, 60)
+          && isText(d.phone, 0, 30)
+          && d.type in ['permanent', 'seasonal', 'daily']
+          && isInt(d.wage, 0, 100000000)
+          && isText(d.wageUnit, 1, 20)
+          && d.joined is timestamp
+          && isText(d.field, 0, 80)
+          && isTextList(d.skills, 20)
+          && isOptionalText(d, 'cnic', 20)
+          && isOptionalText(d, 'village', 80);
+      }
+
+      // One document per day (id yyyy-MM-dd): worker id -> status.
+      function validAttendance(d) {
+        return d.keys().hasOnly(['marks', 'updatedBy', 'updatedAt'])
+          && d.marks is map && d.marks.size() <= 500
+          && d.updatedBy == request.auth.uid
+          && d.updatedAt == request.time;
+      }
+
+      function validLaborPayment(d) {
+        return stamped(['workerId', 'amount', 'date', 'period', 'method', 'paid'])
+          && isText(d.workerId, 1, 40)
+          && isInt(d.amount, 0, 100000000)
+          && d.date is timestamp
+          && isText(d.period, 0, 60)
+          && isText(d.method, 0, 40)
+          && d.paid is bool;
+      }
+
+      function validEquipment(d) {
+        return stamped(['name', 'type', 'model', 'year', 'status', 'hours',
+                        'serviceInterval', 'lastServiceHours', 'value', 'fuel',
+                        'operator', 'registration'])
+          && isText(d.name, 1, 80)
+          && isText(d.type, 1, 40)
+          && isText(d.model, 0, 80)
+          && isInt(d.year, 1900, 2100)
+          && d.status in ['active', 'maintenance', 'idle']
+          && isNum(d.hours, 0, 10000000)
+          && isNum(d.serviceInterval, 0, 100000)
+          && isNum(d.lastServiceHours, 0, 10000000)
+          && isInt(d.value, 0, 10000000000)
+          && isText(d.fuel, 0, 30)
+          && isOptionalText(d, 'operator', 80)
+          && isOptionalText(d, 'registration', 40);
+      }
+
+      function validMaintenance(d) {
+        return stamped(['equipmentId', 'title', 'date', 'kind', 'done', 'cost',
+                        'vendor', 'notes'])
+          && isText(d.equipmentId, 1, 40)
+          && isText(d.title, 1, 120)
+          && d.date is timestamp
+          && d.kind in ['service', 'repair', 'inspection']
+          && d.done is bool
+          && isOptionalInt(d, 'cost', 0, 1000000000)
+          && isOptionalText(d, 'vendor', 80)
+          && isOptionalText(d, 'notes', 1000);
+      }
+
+      function validIrrigation(d) {
+        return stamped(['field', 'crop', 'date', 'durationMin', 'source',
+                        'method', 'waterM3', 'status'])
+          && isText(d.field, 1, 80)
+          && isText(d.crop, 0, 60)
+          && d.date is timestamp
+          && isInt(d.durationMin, 0, 10080)
+          && isText(d.source, 1, 40)
+          && isText(d.method, 1, 40)
+          && isInt(d.waterM3, 0, 10000000)
+          && d.status in ['scheduled', 'completed', 'skipped'];
+      }
+
+      function validPriceNote(d) {
+        return stamped(['crop', 'market', 'price', 'unit', 'date', 'note'])
+          && isText(d.crop, 1, 40)
+          && isText(d.market, 1, 120)
+          && isInt(d.price, 1, 100000000)
+          && isText(d.unit, 1, 20)
+          && d.date is timestamp
+          && isOptionalText(d, 'note', 300);
+      }
+
+      // The document id is the saved listing's id; no other fields.
+      function validSavedListing(d) {
+        return stamped([]);
+      }
+
+      function validRecord(coll, d) {
+        return coll == 'activities' ? validActivity(d)
+          : coll == 'crops' ? validCrop(d)
+          : coll == 'harvests' ? validHarvest(d)
+          : coll == 'transactions' ? validTransaction(d)
+          : coll == 'budgets' ? validBudget(d)
+          : coll == 'inventory' ? validInventory(d)
+          : coll == 'stockMovements' ? validStockMovement(d)
+          : coll == 'purchases' ? validPurchase(d)
+          : coll == 'suppliers' ? validSupplier(d)
+          : coll == 'workers' ? validWorker(d)
+          : coll == 'laborPayments' ? validLaborPayment(d)
+          : coll == 'equipment' ? validEquipment(d)
+          : coll == 'maintenance' ? validMaintenance(d)
+          : coll == 'irrigation' ? validIrrigation(d)
+          : coll == 'priceNotes' ? validPriceNote(d)
+          : coll == 'savedListings' ? validSavedListing(d)
+          : false;
+      }
+
+      // Which member roles may write each kind of record (the owner always
+      // can). Members cannot be added yet; this is ready for when they can.
+      function writers(coll) {
+        return coll in ['transactions', 'budgets', 'laborPayments', 'purchases']
+            ? ['manager', 'accountant']
+          : coll in ['savedListings', 'priceNotes'] ? []
+          : ['manager', 'supervisor'];
+      }
+
+      match /{coll}/{recordId} {
+        allow read: if coll != 'attendance' && canRead(wsId)
+          && coll in ['activities', 'crops', 'harvests', 'transactions',
+                      'budgets', 'inventory', 'stockMovements', 'purchases',
+                      'suppliers', 'workers', 'laborPayments', 'equipment',
+                      'maintenance', 'irrigation', 'priceNotes', 'savedListings'];
+        allow create: if canCreateRecord(writers(coll))
+          && validRecord(coll, incoming());
+        allow update: if canUpdateRecord(writers(coll))
+          && validRecord(coll, incoming());
+        allow delete: if canEdit(wsId, writers(coll))
+          && coll in ['activities', 'crops', 'harvests', 'transactions',
+                      'budgets', 'inventory', 'stockMovements', 'purchases',
+                      'suppliers', 'workers', 'laborPayments', 'equipment',
+                      'maintenance', 'irrigation', 'priceNotes', 'savedListings'];
+      }
+
+      match /attendance/{day} {
+        allow read: if canRead(wsId);
+        allow create, update: if canEdit(wsId, ['manager', 'supervisor'])
+          && day.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+          && validAttendance(incoming());
+        // Attendance days are kept; only removed when the owner deletes
+        // their account.
+        allow delete: if isOwner(wsId);
+      }
+    }
+
+    // ------------------------------------------------------------ marketplace
+    //
+    // Listings and buyer requests are public to signed-in users, but only
+    // their author can change them. Drafts are visible to the seller only.
+
+    function validListing(d) {
+      return d.keys().hasOnly([
+          'sellerId', 'sellerName', 'title', 'categoryId', 'price', 'unit',
+          'quantity', 'location', 'contactPhone', 'image', 'description',
+          'grade', 'negotiable', 'status', 'createdAt', 'updatedAt'
+        ])
+        && d.sellerId == request.auth.uid
+        && isText(d.sellerName, 1, 80)
+        && isText(d.title, 5, 120)
+        && d.categoryId in ['grains', 'fruits', 'vegetables', 'seeds', 'inputs',
+                            'machinery', 'livestock']
+        && isInt(d.price, 1, 1000000000)
+        && isText(d.unit, 1, 20)
+        && isNum(d.quantity, 0, 100000000)
+        && isText(d.location, 0, 120)
+        && isOptionalText(d, 'contactPhone', 30)
+        && isText(d.image, 1, 200)
+        && isText(d.description, 0, 2000)
+        && isOptionalText(d, 'grade', 30)
+        && d.negotiable is bool
+        && d.status in ['active', 'sold', 'draft'];
+    }
+
+    function validRequest(d) {
+      return d.keys().hasOnly([
+          'buyerId', 'buyer', 'crop', 'quantity', 'unit', 'targetPrice',
+          'location', 'needBy', 'contactPhone', 'notes', 'open',
+          'createdAt', 'updatedAt'
+        ])
+        && d.buyerId == request.auth.uid
+        && isText(d.buyer, 1, 80)
+        && isText(d.crop, 1, 40)
+        && isNum(d.quantity, 0.001, 100000000)
+        && isText(d.unit, 1, 20)
+        && isInt(d.targetPrice, 0, 1000000000)
+        && isText(d.location, 0, 120)
+        && d.needBy is timestamp
+        && isOptionalText(d, 'contactPhone', 30)
+        && isOptionalText(d, 'notes', 1000)
+        && d.open is bool;
+    }
+
+    // fromUid repeats the document id (the sender), so a person can find
+    // every offer they sent with one collection-group query.
+    function validOffer(d, fromUid) {
+      return d.keys().hasOnly(['fromUid', 'fromName', 'fromPhone', 'price',
+                               'quantity', 'message', 'at'])
+        && d.fromUid == fromUid
+        && isText(d.fromName, 1, 80)
+        && isOptionalText(d, 'fromPhone', 30)
+        && isInt(d.price, 1, 1000000000)
+        && isNum(d.quantity, 0.001, 100000000)
+        && isOptionalText(d, 'message', 500)
+        && d.at == request.time;
+    }
+
+    match /listings/{id} {
+      // resource is null for a listing that no longer exists.
+      allow read: if verified()
+        && (resource == null
+            || resource.data.status in ['active', 'sold']
+            || resource.data.sellerId == request.auth.uid);
+      allow create: if verified() && validListing(incoming()) && stampsOnCreate();
+      allow update: if verified()
+        && resource.data.sellerId == request.auth.uid
+        && validListing(incoming()) && stampsOnUpdate();
+      allow delete: if verified() && resource.data.sellerId == request.auth.uid;
+
+      // An offer is seen by its sender and by the seller.
+      match /offers/{fromUid} {
+        allow read: if isSelf(fromUid)
+          || (verified() && get(/databases/$(database)/documents/listings/$(id)).data.sellerId == request.auth.uid);
+        allow create, update: if isSelf(fromUid)
+          && get(/databases/$(database)/documents/listings/$(id)).data.status == 'active'
+          && get(/databases/$(database)/documents/listings/$(id)).data.sellerId != request.auth.uid
+          && validOffer(incoming(), fromUid);
+        // The sender withdraws it, or the seller removes it with the listing.
+        allow delete: if isSelf(fromUid)
+          || (verified() && get(/databases/$(database)/documents/listings/$(id)).data.sellerId == request.auth.uid);
+      }
+    }
+
+    match /buyerRequests/{id} {
+      allow read: if verified()
+        && (resource == null
+            || resource.data.open == true
+            || resource.data.buyerId == request.auth.uid);
+      allow create: if verified() && validRequest(incoming()) && stampsOnCreate();
+      allow update: if verified()
+        && resource.data.buyerId == request.auth.uid
+        && validRequest(incoming()) && stampsOnUpdate();
+      allow delete: if verified() && resource.data.buyerId == request.auth.uid;
+
+      match /offers/{fromUid} {
+        allow read: if isSelf(fromUid)
+          || (verified() && get(/databases/$(database)/documents/buyerRequests/$(id)).data.buyerId == request.auth.uid);
+        allow create, update: if isSelf(fromUid)
+          && get(/databases/$(database)/documents/buyerRequests/$(id)).data.open == true
+          && get(/databases/$(database)/documents/buyerRequests/$(id)).data.buyerId != request.auth.uid
+          && validOffer(incoming(), fromUid);
+        allow delete: if isSelf(fromUid)
+          || (verified() && get(/databases/$(database)/documents/buyerRequests/$(id)).data.buyerId == request.auth.uid);
+      }
+    }
+
+    // A person's own offers, wherever they are (collection-group query on
+    // fromUid), so deleting an account can remove them. Listing only, and
+    // only one's own: deleting goes through the rules above.
+    match /{path=**}/offers/{offerId} {
+      allow list: if verified() && resource.data.fromUid == request.auth.uid;
+    }
+
+    // --------------------------------------------------------------- feedback
+
+    match /feedback/{id} {
+      allow update: if false;
+      // Only the sender's own messages, so deleting an account removes them.
+      allow read, delete: if verified() && resource.data.uid == request.auth.uid;
+      allow create: if verified()
+        && incoming().keys().hasOnly(['uid', 'message', 'createdAt'])
+        && incoming().uid == request.auth.uid
+        && isText(incoming().message, 5, 2000)
+        && incoming().createdAt == request.time;
+    }
+  }
+}
